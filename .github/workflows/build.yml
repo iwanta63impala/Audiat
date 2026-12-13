@@ -1,0 +1,39 @@
+# Put this file at .github/workflows/build.yml in the Audiat repo.
+# Builds the Windows zip and the Linux AppImage on GitHub's own machines,
+# so you don't need a Windows PC. Run it from the repo's Actions tab
+# ("Run workflow"), or push a tag like v0.1. Download results from the run page.
+name: Build Audiat
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Audiat-windows
+          path: Audiat-windows.zip
+
+  appimage:
+    # Old Ubuntu on purpose: an AppImage runs on distros with the same or
+    # newer glibc than the one it was built on.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Audiat-AppImage
+          path: Audiat-x86_64.AppImage

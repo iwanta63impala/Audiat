@@ -37,8 +37,15 @@ SPOTIFY_PAGE_CHANGED = (
     "If it is, Spotify may have changed its web page."
 )
 USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) "
+    "Gecko/20100101 Firefox/128.0"
+    if os.name == "nt" else
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
 )
+
+# Windows: stop a console window flashing up for every yt-dlp / ffmpeg run
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 
 # Matching Spotify tracks to YouTube videos
 SEARCH_RESULTS = 5      # YouTube results looked at per song
@@ -50,16 +57,37 @@ LENGTH_TOLERANCE = 10   # seconds of difference still counted as a match
 # Finding programs
 # -------------------------
 
-def find_program(name):
-    """Look next to the AppImage first, then on PATH."""
-    appdir = os.environ.get("APPDIR")
+def default_music_folder():
+    """The system Music folder (follows OneDrive redirects on Windows)."""
+    folder = QtCore.QStandardPaths.writableLocation(
+        QtCore.QStandardPaths.StandardLocation.MusicLocation
+    )
+    return folder or str(Path.home() / "Music")
+
+
+def bundled_folders():
+    """Folders where an installed Audiat keeps its own yt-dlp and ffmpeg."""
+    folders = []
+
+    appdir = os.environ.get("APPDIR")  # Linux AppImage
 
     if appdir:
-        for suffix in ("", ".exe"):
-            path = os.path.join(appdir, "usr", "bin", name + suffix)
+        folders.append(os.path.join(appdir, "usr", "bin"))
 
-            if os.path.isfile(path) and os.access(path, os.X_OK):
-                return path
+    if getattr(sys, "frozen", False):  # Windows .exe made with PyInstaller
+        folders.append(getattr(sys, "_MEIPASS", ""))
+        folders.append(os.path.dirname(sys.executable))
+
+    return [folder for folder in folders if folder]
+
+
+def find_program(name):
+    """Look in Audiat's own folders first, then on PATH."""
+    for folder in bundled_folders():
+        path = os.path.join(folder, name + EXE_SUFFIX)
+
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
 
     return shutil.which(name)
 
@@ -68,9 +96,22 @@ def ytdlp_command():
     executable = find_program("yt-dlp")
 
     if executable:
-        return [executable]
+        command = [executable]
+    elif getattr(sys, "frozen", False):
+        # In a packaged app sys.executable is Audiat itself, so
+        # "-m yt_dlp" would open a second Audiat window. Fail clearly.
+        command = ["yt-dlp"]
+    else:
+        command = [sys.executable, "-m", "yt_dlp"]
 
-    return [sys.executable, "-m", "yt_dlp"]
+    # YouTube downloads need a JavaScript runtime (Deno). Point yt-dlp at
+    # the one packaged with Audiat, if there is one.
+    deno = find_program("deno")
+
+    if deno:
+        command += ["--js-runtimes", f"deno:{deno}"]
+
+    return command
 
 
 def ffmpeg_args():
@@ -82,10 +123,34 @@ def ffmpeg_args():
     return []
 
 
+def stop_process(process, force=False):
+    """End a command and, on Windows, everything it started (ffmpeg)."""
+    if process.poll() is not None:
+        return
+
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=NO_WINDOW,
+                timeout=10
+            )
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # fall back to the plain stop below
+
+    if force:
+        process.kill()
+    else:
+        process.terminate()
+
+
 def spawn(command):
     """Start a command and read its output (errors included) as text."""
-    environment = dict(os.environ, PYTHONIOENCODING="utf-8")
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    environment = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
 
     return subprocess.Popen(
         command,
@@ -96,7 +161,7 @@ def spawn(command):
         encoding="utf-8",
         errors="replace",
         env=environment,
-        creationflags=flags
+        creationflags=NO_WINDOW
     )
 
 
@@ -248,7 +313,8 @@ def fetch_youtube_playlist(url):
             errors="replace",
             timeout=90,
             check=False,
-            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+            env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
+            creationflags=NO_WINDOW,
         )
     except subprocess.TimeoutExpired:
         raise RuntimeError("YouTube took too long to respond. Try again.")
@@ -326,10 +392,20 @@ def fetch_youtube_playlist(url):
 # Matching songs to YouTube
 # -------------------------
 
+WINDOWS_RESERVED = re.compile(
+    r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", re.IGNORECASE
+)
+
+
 def safe_filename(text):
     text = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", text)
     text = re.sub(r"\s+", " ", text).strip(" .")
-    return text[:150] or "track"
+    text = text[:150] or "track"
+
+    if WINDOWS_RESERVED.match(text):
+        text = "_" + text  # Windows can't make a file called CON, NUL...
+
+    return text
 
 
 def track_stem(track):
@@ -420,8 +496,8 @@ class YtDlpJob(QtCore.QThread):
     def cancel(self):
         self.was_cancelled = True
 
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+        if self.process:
+            stop_process(self.process)
 
     def run(self):
         lines = []
@@ -430,7 +506,7 @@ class YtDlpJob(QtCore.QThread):
             self.process = spawn(self.command)
 
             if self.was_cancelled:
-                self.process.terminate()
+                stop_process(self.process)
 
             for raw in self.process.stdout:
                 text = raw.rstrip()
@@ -502,8 +578,7 @@ class MatchJob(QtCore.QThread):
 
         with self.lock:
             for process in list(self.processes):
-                if process.poll() is None:
-                    process.terminate()
+                stop_process(process)
 
     def search_one(self, track):
         """Returns (candidates, error text or None)."""
@@ -525,7 +600,7 @@ class MatchJob(QtCore.QThread):
             try:
                 output, _ = process.communicate(timeout=90)
             except subprocess.TimeoutExpired:
-                process.kill()
+                stop_process(process, force=True)
                 process.communicate()
                 return [], "Search timed out."
             finally:
@@ -845,7 +920,7 @@ class Audiat(QtWidgets.QWidget):
 
         self.download_directory = SETTINGS.value(
             "download_directory",
-            str(Path.home() / "Music")
+            default_music_folder()
         )
 
         self.job = None
@@ -1439,6 +1514,16 @@ class Audiat(QtWidgets.QWidget):
 
 
 if __name__ == "__main__":
+    if os.name == "nt":
+        # Lets Windows show Audiat's own icon on the taskbar, not Python's.
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "Audiat.Audiat"
+            )
+        except Exception:
+            pass
+
     app = QtWidgets.QApplication(sys.argv)
     window = Audiat()
     window.show()
